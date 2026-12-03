@@ -897,24 +897,52 @@ const SKILL_CAT = (() => {
 })();
 function catColor(skill) { return CAT_COLOR[SKILL_CAT[skill]] || "var(--gold)"; }
 function primMelee(b) { return !!(b && b.primary && b.primary.melee); }
+/* An unlocked build is searched under one family but may get its damage anywhere: name and draw it by its largest
+   damage share. Returns null for every other build. */
+const UNLOCKED_SRC = new Map();
+function unlockedSource(b) {
+  if (!b || b.mode !== "unlocked") return null;
+  if (UNLOCKED_SRC.has(b)) return UNLOCKED_SRC.get(b);
+  const parts = [{spec: b.main_spec, label: b.search_family_label || b.main_spec, share: b.main_share || 0},
+                 ...(b.secondary_full || [])].filter(p => p && p.spec && isFinite(p.share));
+  const top = parts.sort((x, y) => y.share - x.share)[0];
+  let src = null;
+  if (!top) console.error(`[ledger][ERROR] unlocked build ${b.family} has no damage shares; keeping its stored label and icon`);
+  else if (top.spec === "melee swings") {
+    const w = b.weave && b.weave.weapon;
+    if (w) src = {melee: w, spec: null, label: human(w) + " (melee)", share: top.share};
+    else console.error(`[ledger][ERROR] unlocked build ${b.family} deals melee damage but names no weapon; keeping its stored label and icon`);
+  } else src = {melee: null, spec: top.spec, label: top.label, share: top.share};
+  UNLOCKED_SRC.set(b, src);
+  return src;
+}
 function famIcon(b) {
   if (!b) return null;
+  const u = unlockedSource(b);
+  if (u) return u.spec ? ICONS["ability:" + u.spec] : null;
   if (b.kind === "melee" || primMelee(b)) return null;
   return ICONS["ability:" + b.main_spec];
 }
 function famFrame(b, size) {
-  const c = b.kind === "melee" || primMelee(b) ? "var(--gold)" : catColor(specSkill(b.main_spec));
+  const u = unlockedSource(b);
+  const c = u ? (u.melee ? "var(--gold)" : catColor(specSkill(u.spec))) : b.kind === "melee" || primMelee(b) ? "var(--gold)" : catColor(specSkill(b.main_spec));
   const el = document.createElement("span");
   el.className = "frame";
   el.style.setProperty("--c", c);
-  if (b.kind === "melee") el.appendChild(itemVisual(b.family.split(":")[1], size || 34, {}));
+  if (u && u.melee) el.appendChild(itemVisual(u.melee, size || 34, {}));
+  else if (u) { const ic = famIcon(b); el.innerHTML = ic ? `<img src="${ic}" alt="">` : ""; }
+  else if (b.kind === "melee") el.appendChild(itemVisual(b.family.split(":")[1], size || 34, {}));
   else if (!b.main_spec && b.items && b.items.mainhand) el.appendChild(itemVisual(itemKey(b.items.mainhand), size || 34, {}));
   else { const ic = famIcon(b); el.innerHTML = ic ? `<img src="${ic}" alt="">` : ""; }
   return el;
 }
 function bugGain(b) { return b.mode === "bugged" && b.intended_check ? b.cycle - b.intended_check.cycle : 0; }
 function bigBugs(b) { return (b.bug_effects || []).filter(x => x.cycle_delta >= 0.25 || x.dps_ratio >= 1.25 || x.pack_ratio >= 1.5); }
-function famLabel(b) { return b.kind === "melee" ? b.family_label.replace("Melee - ", "") + " (melee)" : b.family_label; }
+function famLabel(b) {
+  const u = unlockedSource(b);
+  if (u) { const n = (b.family_label.match(/^Unlocked #(\d+)/) || [])[1]; return `Unlocked${n ? " #" + n : ""}: ${u.label}`; }
+  return b.kind === "melee" ? b.family_label.replace("Melee - ", "") + " (melee)" : b.family_label;
+}
 function scaleTag(b) { return b.kind === "melee" || /AD/.test(b.scaling) ? "AD" : "AP"; }
 
 /* ---------- item visuals: real 3D models for weapons and offhands, extruded sprites for flat items ---------- */
@@ -3726,10 +3754,15 @@ renderViewer = function () {
   }
   if (b.stance_fallback) calls.push(callout(true, "Stance", "Scored melee instead of mid-range", esc(stanceWhy(b))));
   if (b.mode === "nododge") calls.push(callout(true, "Special", "Stands at the boss and never dodges", esc((META.special || {}).rule || "Every boss attack lands.")));
-  if (b.mode === "unlocked") calls.push(callout(true, "Unlocked", "Any damage mix, outside the family rules", esc((META.unlocked || {}).rule || "No main-share rule and no cap on secondaries.")));
+  if (b.mode === "unlocked") {
+    const u = unlockedSource(b), fam = b.search_family_label || b.family;
+    const src = u ? `Searched as the ${fam} family; ${u.melee ? human(u.melee).toLowerCase() + " swings" : u.label} deal ${pct(u.share)} of its damage. ` : "";
+    calls.push(callout(true, "Unlocked", "Any damage mix, outside the family rules", esc(src + ((META.unlocked || {}).rule || "No main-share rule and no cap on secondaries."))));
+  }
   if (f.tether && f.tether.pass === false) calls.push(callout(false, "Tether", `Collection is not broken in time at tier ${g}`,
     `It needs ${num(f.tether.need)} damage within ${f.tether.window_s} s; this build takes ${secs(f.tether.break_s)}. Each failure heals the boss ${pct(VK.tether_fail_heal)} and lands a heavy hit (${pct(f.tether.fail_share_pool)} of your health).`));
-  const eyebrow = primMelee(b) ? `Mage · ${human(b.primary.weapon || "melee")} swings` : b.kind === "melee" ? `Melee · ${human(b.family.split(":")[1])}` : `${SKILL_CAT[specSkill(b.main_spec)] || "Ability"} · ${human(specSkill(b.main_spec))}`;
+  const ub = unlockedSource(b);
+  const eyebrow = ub ? (ub.melee ? `Melee · ${human(ub.melee)}` : `${SKILL_CAT[specSkill(ub.spec)] || "Ability"} · ${human(specSkill(ub.spec))}`) : primMelee(b) ? `Mage · ${human(b.primary.weapon || "melee")} swings` : b.kind === "melee" ? `Melee · ${human(b.family.split(":")[1])}` : `${SKILL_CAT[specSkill(b.main_spec)] || "Ability"} · ${human(specSkill(b.main_spec))}`;
   v.innerHTML = `<div class="panel orn hero">
       <div><button class="btn backbtn" id="back">← All builds<\/button><\/div>
       <div class="hero-top"><span id="heroframe"><\/span>
